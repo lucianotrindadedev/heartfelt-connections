@@ -110,6 +110,7 @@ import { haltConversationForNoCredits } from "@/lib/credits.server";
 import { isInsufficientCreditsError } from "@/lib/agents/llm.server";
 import { escalateToHuman } from "@/lib/tools/escalate-human.server";
 import {
+  lojaJaConhecida,
   parseTransferUnits,
   resolveTransferUnit,
   TRANSFER_TAG,
@@ -2195,6 +2196,36 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
         escalation_reason:
           finalLeadData.escalation_reason?.trim() || `Transferido para ${transferUnit.name}`,
       };
+    }
+    // Central de lojas: escalada SEM loja, mas a conversa já diz qual é a loja
+    // (resumo com "Unidade: X", campo unidade coletado, loja citada na
+    // resposta). Vai para a loja, não para o suporte geral. Ver lojaJaConhecida.
+    if (!transferUnit && newStage === "ESCALATED" && stage !== "ESCALATED" && transferUnits.length > 0) {
+      const conhecida = lojaJaConhecida(transferUnits, {
+        reason: finalLeadData.escalation_reason,
+        reply: result.reply,
+        customFields: finalLeadData.custom_fields as Record<string, unknown> | null | undefined,
+        selectedAgenda: (finalLeadData as { selected_agenda?: string | null }).selected_agenda,
+      });
+      if (conhecida) {
+        console.warn(
+          `[orch:telemetry] ${JSON.stringify({
+            event: "transfer_unit_inferred",
+            conv: conversationId,
+            account: accountId,
+            agent: agentId,
+            unit: conhecida.unit.name,
+            fonte: conhecida.fonte,
+            stage_from: stage,
+          })}`,
+        );
+        finalLeadData = {
+          ...finalLeadData,
+          transfer_unit: conhecida.unit.name,
+          escalation_reason:
+            finalLeadData.escalation_reason?.trim() || `Transferido para ${conhecida.unit.name}`,
+        };
+      }
     }
 
     let escalationHeldForPhone = false;

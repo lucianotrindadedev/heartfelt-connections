@@ -94,6 +94,70 @@ export function resolveTransferUnit(
   return partial.length === 1 ? partial[0]! : null;
 }
 
+/** Lojas citadas pelo nome num texto livre (nome inteiro, ou sem "Shopping"). */
+function lojasCitadas(units: TransferUnit[], texto: string | null | undefined): TransferUnit[] {
+  const t = ` ${norm(texto ?? "")} `;
+  if (t.trim() === "") return [];
+  return units.filter((u) => {
+    const n = norm(u.name);
+    const curto = n.replace(/\bshopping\b/g, " ").replace(/\s+/g, " ").trim();
+    return t.includes(` ${n} `) || (curto !== n && curto.length >= 6 && t.includes(` ${curto} `));
+  });
+}
+
+export interface LojaConhecida {
+  unit: TransferUnit;
+  /** De onde veio a loja (telemetria). */
+  fonte: "motivo_unidade" | "custom_fields" | "resposta" | "motivo" | "agenda";
+}
+
+/**
+ * Escalada sem loja numa central, mas a conversa já diz qual é a loja. A IA
+ * escreve "vou te passar com a equipe da unidade Madureira Shopping" e preenche
+ * o resumo com "📍 Unidade: Madureira Shopping", mas esquece o transfer_unit;
+ * aí o alerta ia para o suporte geral em vez da loja (Game Point, 26/11–01/12:
+ * 13 de 17 escaladas gerais já tinham a loja). Ordem de confiança: linha
+ * "Unidade:" do resumo, campo unidade/loja coletado, loja citada na resposta,
+ * loja citada no resumo, agenda escolhida. Cada fonte só vale se apontar UMA
+ * loja; nenhuma fonte clara → null (segue a escalada geral).
+ */
+export function lojaJaConhecida(
+  units: TransferUnit[],
+  ctx: {
+    reason?: string | null;
+    reply?: string | null;
+    customFields?: Record<string, unknown> | null;
+    selectedAgenda?: string | null;
+  },
+): LojaConhecida | null {
+  if (units.length === 0) return null;
+  const linha = /unidade\s*:\s*([^|\n]+)/i.exec(ctx.reason ?? "")?.[1];
+  const daLinha = resolveTransferUnit(units, linha) ?? unica(lojasCitadas(units, linha));
+  if (daLinha) return { unit: daLinha, fonte: "motivo_unidade" };
+
+  const campos = Object.entries(ctx.customFields ?? {})
+    .filter(([k]) => /unidade|loja/i.test(k))
+    .map(([, v]) => resolveTransferUnit(units, String(v ?? "")))
+    .filter((u): u is TransferUnit => !!u);
+  const doCampo = unica(campos);
+  if (doCampo) return { unit: doCampo, fonte: "custom_fields" };
+
+  const daResposta = unica(lojasCitadas(units, ctx.reply));
+  if (daResposta) return { unit: daResposta, fonte: "resposta" };
+
+  const doMotivo = unica(lojasCitadas(units, ctx.reason));
+  if (doMotivo) return { unit: doMotivo, fonte: "motivo" };
+
+  const daAgenda = resolveTransferUnit(units, ctx.selectedAgenda);
+  if (daAgenda) return { unit: daAgenda, fonte: "agenda" };
+  return null;
+}
+
+function unica(lista: TransferUnit[]): TransferUnit | null {
+  const nomes = new Set(lista.map((u) => u.name));
+  return nomes.size === 1 ? lista[0]! : null;
+}
+
 /** Bloco do prompt com as lojas e como transferir. Vazio sem lojas cadastradas. */
 export function buildTransferUnitsPromptBlock(units: TransferUnit[]): string {
   if (units.length === 0) return "";

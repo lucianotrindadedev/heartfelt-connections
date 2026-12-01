@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildTransferUnitsPromptBlock,
+  lojaJaConhecida,
   normalizeUnitPhone,
   parseTransferUnits,
   resolveTransferUnit,
@@ -72,5 +73,51 @@ describe("bloco do prompt", () => {
   });
   it("sem lojas cadastradas, nada entra no prompt", () => {
     expect(buildTransferUnitsPromptBlock([])).toBe("");
+  });
+});
+
+describe("lojaJaConhecida", () => {
+  const lojas = parseTransferUnits(
+    serializeTransferUnits([
+      { name: "Shopping Américas", phone: "21 99999-0001" },
+      { name: "Madureira Shopping", phone: "21 99999-0002" },
+      { name: "WestShopping", phone: "21 99999-0003" },
+      { name: "TopShopping", phone: "21 99999-0004" },
+      { name: "Via Parque", phone: "21 99999-0005" },
+    ]),
+  );
+  it("linha 'Unidade:' do resumo", () => {
+    const r = lojaJaConhecida(lojas, {
+      reason: "🚨 ALERTA DE FECHAMENTO / URGENTE: SIM 🧠 Motivo: data em 2027 👤 Lead: Ana | 📍 Unidade: Via Parque 🧭 Etapa: valores",
+    });
+    expect(r?.unit.name).toBe("Via Parque");
+    expect(r?.fonte).toBe("motivo_unidade");
+  });
+  it("campo unidade coletado quando o resumo não diz", () => {
+    const r = lojaJaConhecida(lojas, {
+      reason: "Dúvida fora do escopo: pacote de Black Friday.",
+      customFields: { unidade: "Madureira Shopping", mes_evento: "Junho" },
+    });
+    expect(r?.unit.name).toBe("Madureira Shopping");
+  });
+  it("loja citada na resposta, inclusive sem a palavra Shopping", () => {
+    expect(
+      lojaJaConhecida(lojas, {
+        reason: "Lead pediu falar com responsável.",
+        reply: "Perfeito! Vou te passar com o responsável da unidade Américas agora.",
+      })?.unit.name,
+    ).toBe("Shopping Américas");
+  });
+  it("agenda escolhida como último recurso", () => {
+    expect(lojaJaConhecida(lojas, { reason: "Lead recusou a visita.", selectedAgenda: "WestShopping" })?.unit.name).toBe(
+      "WestShopping",
+    );
+  });
+  it("duas lojas na mesma fonte não decidem; sem loja → null", () => {
+    expect(
+      lojaJaConhecida(lojas, { reply: "Temos a TopShopping e a WestShopping, qual fica melhor?" }),
+    ).toBeNull();
+    expect(lojaJaConhecida(lojas, { reason: "Dúvida sobre recarga de cartão." })).toBeNull();
+    expect(lojaJaConhecida([], { reason: "📍 Unidade: Via Parque" })).toBeNull();
   });
 });
