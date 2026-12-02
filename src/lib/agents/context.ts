@@ -146,6 +146,12 @@ export interface AgentContext {
    *  (agenda, mídia) — o objetivo é testar conversa + tools sem sujar o CRM.
    *  Diferente de dryRun, que também bloqueia tools/eventos. */
   disableTags?: boolean;
+
+  /** Opção agenda_so_apos_valores ligada e a equipe ainda não apresentou valores
+   *  nesta conversa: a agenda está fechada para a IA (as integrações de agenda
+   *  já chegam desligadas) e o qualifier recebe a linha de agenda fechada.
+   *  Ver comercial-com-equipe.ts. */
+  agendaTravadaAteValores?: boolean;
 }
 
 /** Resultado padronizado de um sub-agente. */
