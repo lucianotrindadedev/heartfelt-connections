@@ -84,6 +84,7 @@ import {
   loadHelenaAccount,
   loadHelenaContactFromSession,
   sendHelenaText,
+  setHelenaContactTags,
   type HelenaContact,
 } from "@/lib/helena.server";
 import {
@@ -157,6 +158,15 @@ import { isTechRetryReply } from "./booking-failure";
 import { removerVocativoInformal } from "./vocativo-guard";
 import { corrigirSaudacao } from "./saudacao-guard";
 import { ofertaAguardaPedido } from "./sinal-de-agendamento";
+import {
+  agendaTravadaAteValores,
+  deveForcarRepasseComercial,
+  equipeAssumiuConversa,
+  motivoRepasseComercial,
+  pausarQuandoEquipeAssumeLigado,
+  repasseComercialPendente,
+  respostaRepasseComercial,
+} from "./comercial-com-equipe";
 import {
   NEUTRAL_REPEAT_ACK,
   REPHRASE_PREFIX,
@@ -733,6 +743,9 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
       // A loja da transferência anterior (central de lojas) idem: sem isto, a
       // loja ainda gravada forçaria uma nova transferência já no próximo turn.
       leadData = { ...leadData, escalation_reason: "", transfer_unit: "" };
+      // A equipe devolveu a conversa (tirou a etiqueta): o que ela falou até
+      // aqui já foi tratado — não pode calar a IA de novo (ver logo abaixo).
+      if (meta) meta.equipe_assumiu_tratada_ate = new Date().toISOString();
     }
     // Captura ANTES de qualquer mutação — usado para detectar transições de
     // agendamento (sem→com = agendou; com→sem = cancelou) e disparar a
@@ -744,6 +757,62 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
     const interestBefore = (leadData.interest ?? "").trim();
     const leads360Synced = !!leadData.leads360_lead_sent;
     const agentSettings = (agent.data.settings as Record<string, string> | null) ?? {};
+
+    // ── Trava: a equipe assumiu a conversa ─────────────────────────────────
+    // Opção pausar_quando_equipe_assume. A atendente escreveu para o lead numa
+    // conversa que a IA conduzia → a IA se cala e o contato ganha a etiqueta
+    // "IA Desligada" (a fonte da verdade do pause em todo o resto). Para
+    // devolver, a equipe tira a etiqueta — a retomada acima marca as falas dela
+    // como tratadas. Ver comercial-com-equipe.ts (caso Amazing CCZ).
+    if (pausarQuandoEquipeAssumeLigado(agentSettings)) {
+      const assumiuEm = equipeAssumiuConversa(
+        ordered,
+        (meta?.equipe_assumiu_tratada_ate as string | undefined) ?? null,
+      );
+      if (assumiuEm) {
+        let etiquetaAplicada = false;
+        if (helenaContact?.id) {
+          try {
+            const helena = await loadHelenaAccount(accountId);
+            const res = await setHelenaContactTags(
+              helena,
+              helenaContact.id,
+              [AI_DISABLED_TAG],
+              "InsertIfNotExists",
+            );
+            etiquetaAplicada = res.ok;
+          } catch (e) {
+            console.error(`[orch] conv=${conversationId} falha ao pausar (equipe assumiu):`, e);
+          }
+        }
+        console.warn(
+          `[orch:telemetry] ${JSON.stringify({
+            event: "equipe_assumiu_ia_pausada",
+            conv: conversationId,
+            account: accountId,
+            agent: agentId,
+            staff_at: assumiuEm,
+            tag_applied: etiquetaAplicada,
+            stage,
+          })}`,
+        );
+        // Sem etiqueta aplicada, a marca NÃO é gravada: no próximo turn a trava
+        // tenta de novo — a IA continua calada (silêncio é o fail-safe).
+        if (etiquetaAplicada) {
+          await sb
+            .from("conversations")
+            .update({
+              meta: {
+                ...(meta ?? {}),
+                equipe_assumiu_tratada_ate: assumiuEm,
+                equipe_assumiu_pausou_em: new Date().toISOString(),
+              },
+            })
+            .eq("id", conversationId);
+        }
+        return;
+      }
+    }
 
     // Telefone para REGISTRO/AVISO (equipe da clínica, escalação, Leads360) —
     // NÃO para entrega (o Helena entrega por sessionId, ignora o phone).
@@ -815,11 +884,20 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
           .eq("account_id", accountId)
           .maybeSingle(),
       ]);
+    // Opção agenda_so_apos_valores: até a equipe apresentar os valores nesta
+    // conversa, a IA opera como agente SEM agenda — o qualifier não oferta
+    // horário, o scheduler não roda e estágios de agendamento são rebaixados
+    // (clampStageForBooking). Ver comercial-com-equipe.ts (caso Amazing CCZ).
+    const agendaTravada = agendaTravadaAteValores(agentSettings, ordered);
+    if (agendaTravada) {
+      console.log(`[orch] conv=${conversationId} agenda fechada até a equipe apresentar valores`);
+    }
     const hasBookingIntegration =
-      !!clinicorpCfg.data?.ativo ||
-      !!clinupCfg.data?.ativo ||
-      !!gcalCfg.data?.ativo ||
-      !!clinicExpertsCfg.data?.ativo;
+      !agendaTravada &&
+      (!!clinicorpCfg.data?.ativo ||
+        !!clinupCfg.data?.ativo ||
+        !!gcalCfg.data?.ativo ||
+        !!clinicExpertsCfg.data?.ativo);
 
     // Agendas Google (multi-agenda). Só consulta quando o GCal está ativo.
     // Vazio = agenda única (comportamento atual). 2+ = agente escolhe via prompt.
@@ -1071,11 +1149,14 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
       temperature: (llm.data?.temperature as number | undefined) ?? 0.5,
       modelTemperatures: (llm.data?.model_temperatures as Record<string, number> | undefined) ?? {},
       orKey,
+      // Agenda fechada (agenda_so_apos_valores): nenhuma integração de agenda
+      // chega aos sub-agentes — sem tools de horário, sem bloco de agenda no prompt.
+      agendaTravadaAteValores: agendaTravada,
       integrations: {
-        clinicorp: !!clinicorpCfg.data?.ativo,
-        clinup: !!clinupCfg.data?.ativo,
-        googleCalendar: !!gcalCfg.data?.ativo,
-        clinicExperts: !!clinicExpertsCfg.data?.ativo,
+        clinicorp: !agendaTravada && !!clinicorpCfg.data?.ativo,
+        clinup: !agendaTravada && !!clinupCfg.data?.ativo,
+        googleCalendar: !agendaTravada && !!gcalCfg.data?.ativo,
+        clinicExperts: !agendaTravada && !!clinicExpertsCfg.data?.ativo,
         escalation: !!escCfg.data?.ativo,
         googleSheets: googleSheets.length > 0,
       },
@@ -2159,6 +2240,37 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
       newStage = "ESCALATED";
     }
 
+    // Conversa comercial é da equipe (opção agenda_so_apos_valores). O lead
+    // tocou em valores, bolsa, neurodivergência ou visita e a IA já respondeu 2
+    // vezes sem passar para a equipe → passa agora. O prompt manda coletar e
+    // passar; o modelo deixava de passar na maioria das vezes (Amazing CCZ: 17
+    // de 22 segundas perguntas de valor ficaram com a IA). Ver comercial-com-equipe.ts.
+    let repasseComercialForcado = false;
+    if (agendaTravada && newStage !== "ESCALATED" && stage !== "ESCALATED") {
+      const pendente = repasseComercialPendente(ordered);
+      if (deveForcarRepasseComercial(pendente)) {
+        repasseComercialForcado = true;
+        console.warn(
+          `[orch:telemetry] ${JSON.stringify({
+            event: "repasse_comercial_forcado",
+            conv: conversationId,
+            account: accountId,
+            agent: agentId,
+            assuntos: pendente!.assuntos,
+            respostas_desde: pendente!.respostasDaIaDesde,
+            stage_from: stage,
+            stage_proposed: newStage,
+          })}`,
+        );
+        finalLeadData = {
+          ...finalLeadData,
+          escalation_reason: motivoRepasseComercial(pendente!, finalLeadData.escalation_reason),
+        };
+        reply = respostaRepasseComercial(pendente!);
+        newStage = "ESCALATED";
+      }
+    }
+
     // Instagram/Messenger sem telefone: a transferência espera o número. Roda
     // DEPOIS do ghost-escalation acima (que pode ter forçado o ESCALATED) e
     // troca a resposta pelo pedido do WhatsApp; o escalation_reason fica no
@@ -2401,6 +2513,9 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
             ? ((result.telemetry?.same_turn_handoff as string) ?? true)
             : undefined,
           ghost_escalation_forced: ghostEscalationForced || undefined,
+          // agenda_so_apos_valores: agenda fechada neste turno / passagem forçada.
+          agenda_travada_ate_valores: agendaTravada || undefined,
+          repasse_comercial_forcado: repasseComercialForcado || undefined,
           escalation_held_for_phone: escalationHeldForPhone || undefined,
           escalation_resumed_after_phone: escalationResumedAfterPhone || undefined,
           forced_scheduling_advance: forcedSchedulingAdvance || undefined,

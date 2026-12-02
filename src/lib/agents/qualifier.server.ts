@@ -62,6 +62,7 @@ import {
   contarTurnosDoLead,
   ofertaAguardaPedido,
 } from "./sinal-de-agendamento";
+import { LINHA_AGENDA_SO_APOS_VALORES } from "./comercial-com-equipe";
 
 /** A oferta de horário espera o pedido do lead neste turno? Ver sinal-de-agendamento.ts. */
 function aguardaPedidoDeAgenda(ctx: AgentContext): boolean {
@@ -630,7 +631,7 @@ horários/slots) nem quando ele só está respondendo normalmente.`;
 - 🗓️ CALENDÁRIO (dia da semana de cada data — COPIE daqui, nunca calcule de cabeça): ${calendarioProximosDias()}
 ${linhaSaudacaoDoHorario()}
 ${linhaPerguntaHorarioDoServico(lastUserBurst(ctx.history))}
-${aguardaPedidoDeAgenda(ctx) ? LINHA_OFERTA_AGUARDA_PEDIDO : ""}
+${ctx.agendaTravadaAteValores ? LINHA_AGENDA_SO_APOS_VALORES : aguardaPedidoDeAgenda(ctx) ? LINHA_OFERTA_AGUARDA_PEDIDO : ""}
 - Stage corrente: ${ctx.stage}
 - Ciclos de conversa já completos: ${cycleCount}
 - Canal: ${ctx.channel}
