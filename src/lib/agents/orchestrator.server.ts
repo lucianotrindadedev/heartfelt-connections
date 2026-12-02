@@ -2088,7 +2088,15 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
           prev_preview: baselineAnterior.slice(0, 120),
         })}`,
       );
-      if (finalLeadData.appointment_id) {
+      if (newStage === "ESCALATED" && stage !== "ESCALATED") {
+        // A IA está PASSANDO a conversa para a equipe neste turno. Depois desta
+        // resposta ela se cala (etiqueta "IA Desligada"), então a troca não pode
+        // ser uma pergunta — o lead responderia e ninguém leria até a equipe
+        // assumir. Caso real (Amazing CCZ, teste da equipe, 02/12): o modelo
+        // repetiu "Regular, Semi ou Integral?" já respondido e escalou junto; a
+        // trava trocou por "Pode me contar um pouco mais…" e a IA ficou muda.
+        reply = escalationDoneReply(finalLeadData.name);
+      } else if (finalLeadData.appointment_id) {
         // JÁ AGENDADO: nunca re-oferecer agendamento. O fallback antigo caía no
         // ramo genérico e dizia "quer seguir com o agendamento agora? Posso te
         // mostrar os horários" — sem sentido, a visita já está marcada. Caso
