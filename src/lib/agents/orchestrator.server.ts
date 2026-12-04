@@ -2700,6 +2700,18 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
           name: leads360Name,
           phone: leads360Phone,
           datetimeIso: (finalLeadData.selected_slot_iso as string | undefined) ?? null,
+          // Central de lojas: a loja da agenda em que a visita foi criada. Sem
+          // ela o Central360 mostrava a visita "Sem unidade".
+          loja:
+            resolveTransferUnit(
+              transferUnits,
+              (finalLeadData as { selected_agenda?: string | null }).selected_agenda,
+            )?.name ??
+            resolveTransferUnit(
+              transferUnits,
+              (finalLeadData.custom_fields as Record<string, string> | undefined)?.unidade,
+            )?.name ??
+            null,
         });
       }
       if (newStage === "ESCALATED" && stage !== "ESCALATED") {

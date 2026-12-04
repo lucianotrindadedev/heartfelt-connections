@@ -112,18 +112,34 @@ export async function sendLeads360Interest(
   });
 }
 
-/** POST /agendado — agendamento criado. A data/hora vai em notes (o endpoint
- *  não tem campo de data próprio). */
+/**
+ * Texto de notes do /agendado. O endpoint não tem campo de data nem de loja:
+ * o Central360 lê a data de "Agendado para dd/mm/aaaa às hh:mm" e a loja de um
+ * nome de loja no texto. Sem a loja, a visita aparecia "Sem unidade" no
+ * calendário da rede (Game Point, dez/2026: 56 agendados da IA sem loja, todos
+ * com a loja gravada na conversa).
+ */
+export function notasDoAgendado(p: {
+  datetimeIso?: string | null;
+  loja?: string | null;
+  extraNotes?: string;
+}): string {
+  const quando = p.datetimeIso ? `Agendado para ${formatBrDateTime(p.datetimeIso)}` : "Agendado pela IA";
+  const partes = [quando];
+  if (p.loja?.trim()) partes.push(`Loja: ${p.loja.trim()}`);
+  if (p.extraNotes?.trim()) partes.push(p.extraNotes.trim());
+  return partes.join(" — ");
+}
+
+/** POST /agendado — agendamento criado (data e loja vão em notes). */
 export async function sendLeads360Scheduled(
   cfg: Leads360Config,
-  p: { name: string; phone: string; datetimeIso?: string | null; extraNotes?: string },
+  p: { name: string; phone: string; datetimeIso?: string | null; loja?: string | null; extraNotes?: string },
 ): Promise<void> {
-  const quando = p.datetimeIso ? `Agendado para ${formatBrDateTime(p.datetimeIso)}` : "Agendado pela IA";
-  const notes = p.extraNotes ? `${quando} — ${p.extraNotes}` : quando;
   await postLeads360(cfg, "/agendado", {
     name: p.name,
     phone: p.phone,
-    notes,
+    notes: notasDoAgendado(p),
   });
 }
 
