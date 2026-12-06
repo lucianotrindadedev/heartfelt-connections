@@ -47,7 +47,12 @@ const VALIDATION_MARKERS =
  * escalation_reason="falha_tecnica_agendamento". A resposta certa é deixar o LLM
  * responder ao que o lead pediu, que é o que a própria mensagem do guard instrui.
  */
-const GUARD_HOLD_KINDS = new Set(["slot_not_offered", "date_mismatch", "intent_hold"]);
+const GUARD_HOLD_KINDS = new Set([
+  "slot_not_offered",
+  "date_mismatch",
+  "intent_hold",
+  "fora_do_plantao",
+]);
 
 /**
  * true quando `result` é um HOLD deliberado de guard (ver GUARD_HOLD_KINDS) — não

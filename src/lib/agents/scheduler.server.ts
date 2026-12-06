@@ -9,6 +9,14 @@
 // - Tools só estão disponíveis se o stage atual permitir (ex.: agendar_clinicorp
 //   só funciona se já temos selected_slot_iso + name).
 
+import {
+  dentroDoPlantao,
+  plantaoDoLead,
+  regraDoPlantao,
+  semVagaNoPlantao,
+  vagasDoPlantao,
+  type Plantao,
+} from "./plantao";
 import { z } from "zod";
 import { calendarioProximosDias } from "@/lib/dia-da-semana";
 import { sanitizeStructuredAgentJson, stripNullishFields } from "./parse-llm-json.server";
@@ -1149,6 +1157,22 @@ function almocoDoDia(ctx: AgentContext, localDate: string): AlmocoDoDia | null {
   return inicio >= 0 && fim > inicio ? { inicio, fim } : null;
 }
 
+/**
+ * Plantão que restringe a agenda deste lead (settings.plantao_json), ou null.
+ * Só na agenda Clinicorp — os outros provedores não filtram por ele. Quem já tem
+ * horário marcado ou está trocando segue livre: a equipe já conta com essa pessoa.
+ */
+function plantaoAtivo(ctx: AgentContext): Plantao | null {
+  const i = ctx.integrations;
+  if (!i.clinicorp || i.googleCalendar || i.clinup || i.clinicExperts) return null;
+  if (ctx.leadData.appointment_id || (ctx.leadData.remarcar_de_id ?? "").trim()) return null;
+  return plantaoDoLead({
+    settings: ctx.agentSettings,
+    history: ctx.history,
+    anuncio: ctx.helenaContact?.utm?.content,
+  });
+}
+
 export async function execListarHorarios(
   ctx: AgentContext,
   diasAFrente?: number,
@@ -1708,6 +1732,68 @@ export async function execListarHorarios(
     new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(d);
 
   const bounds = periodoParaHoras(resolvedPeriodo);
+
+  // PLANTÃO (campanha com datas fixas): a busca só enxerga essas datas, então
+  // nem o modelo nem a auto-seleção têm outro dia para ofertar. Ver plantao.ts.
+  const plantao = plantaoAtivo(ctx);
+  if (plantao) {
+    const agenda = await listClinicorpSlots(
+      ctx.accountId,
+      plantao.datas[0]!,
+      plantao.datas[plantao.datas.length - 1]!,
+    );
+    const falhas = agenda.failedDates.filter((d) => plantao.datas.includes(d));
+    const vagas = vagasDoPlantao(plantao, agenda.slots, {
+      dia: anchorKeyRaw,
+      noTurno: bounds
+        ? (x) => {
+            const m = minutesOfDayFromLabel(x.fromTime);
+            return m >= bounds.min * 60 && m < bounds.max * 60;
+          }
+        : null,
+    });
+    const oferta = limitarComVariedadeDeTurno(
+      rankSlotsByRequestedHour(
+        vagas.slots,
+        resolvedHora,
+        (x) => minutesOfDayFromLabel(x.fromTime),
+        (x) => x.localDate,
+      ),
+      6,
+      (x) => minutesOfDayFromLabel(x.fromTime),
+    )
+      .sort((a, b) => a.start.localeCompare(b.start))
+      .map(formatSlot);
+    console.log(
+      `[scheduler] listar_horarios conv=${ctx.conversationId}: lead do plantão "${plantao.nome}" — ${oferta.length} horário(s) em ${plantao.datas.join(",")}`,
+    );
+    if (oferta.length === 0) {
+      return {
+        result: JSON.stringify({
+          count: 0,
+          slots: [],
+          plantao:
+            falhas.length > 0
+              ? `A agenda do plantão NÃO pôde ser consultada agora (${falhas.join(", ")}). NÃO diga que está lotada e NÃO ofereça outra data: peça um instante para verificar de novo.`
+              : semVagaNoPlantao(plantao),
+        }),
+        patch: { offered_slots: [] },
+      };
+    }
+    return {
+      result: JSON.stringify({
+        count: oferta.length,
+        slots: oferta,
+        plantao: regraDoPlantao(plantao),
+        ...(vagas.avisos.length > 0 ? { avisos: vagas.avisos } : {}),
+        ...(falhas.length > 0
+          ? { aviso_falha: `Não foi possível consultar ${falhas.join(", ")}. NÃO diga que esse dia está lotado.` }
+          : {}),
+      }),
+      patch: { offered_slots: oferta },
+    };
+  }
+
   // Contas com oferta configurada (oferta_primeiro_manha_tarde): o turno pedido
   // respeita o ALMOÇO do expediente — manhã até o início, tarde a partir do fim.
   // Antes, "tarde" era 12h–18h fixo e o almoço (que a Clinicorp mostra como
@@ -2375,7 +2461,7 @@ export function isSlotNotOffered(
  * do antigo falhar, o novo vale do mesmo jeito: o antigo fica na agenda e o
  * erro vai para o log/telemetria para a equipe remover.
  */
-async function execCriarAgendamento(ctx: AgentContext, agendaLabel?: string): Promise<ToolOutcome> {
+export async function execCriarAgendamento(ctx: AgentContext, agendaLabel?: string): Promise<ToolOutcome> {
   // Antecedência mínima configurada: nenhum caminho (tool do LLM ou booking
   // determinístico) cria evento em cima da hora. O horário escolhido é limpo
   // para a busca seguinte não devolvê-lo de novo (ver o atalho de
@@ -2407,6 +2493,29 @@ async function execCriarAgendamento(ctx: AgentContext, agendaLabel?: string): Pr
         error: `Este horário não respeita a antecedência mínima de ${antecedenciaMs / 3_600_000}h. NÃO confirme a visita e NÃO explique a regra: chame listar_horarios de novo e ofereça dois horários disponíveis.`,
       }),
       patch: { selected_slot_iso: "" },
+    };
+  }
+  // PLANTÃO: última barreira. A busca já só traz as datas do plantão; isto pega
+  // horário ofertado antes da campanha ser ligada ou escrito pelo modelo.
+  const plantao = plantaoAtivo(ctx);
+  if (plantao && escolhido && !dentroDoPlantao(plantao, escolhido)) {
+    console.warn(
+      `[scheduler:telemetry] ${JSON.stringify({
+        event: "booking_blocked_fora_do_plantao",
+        conv: ctx.conversationId,
+        account: ctx.accountId,
+        agent: ctx.agentId,
+        slot: escolhido,
+        datas: plantao.datas,
+      })}`,
+    );
+    return {
+      result: JSON.stringify({
+        ok: false,
+        error_kind: "fora_do_plantao",
+        error: `O horário escolhido não é do plantão. NÃO confirme. ${regraDoPlantao(plantao)} Chame listar_horarios e ofereça os horários do plantão.`,
+      }),
+      patch: { selected_slot_iso: CLEARED_SLOT, offered_slots: [] },
     };
   }
   const out = await criarAgendamentoNoProvedor(ctx, agendaLabel);
@@ -2730,6 +2839,29 @@ async function criarAgendamentoNoProvedor(
     effectivePhone: bookingPhone,
     leadData: { ...ld, name: leadName },
   };
+
+  // SIMULAÇÃO (treinador, replay, diagnóstico): para aqui, antes de QUALQUER
+  // provedor. O dryRun só pulava etiquetas e avisos; a criação seguia e marcava
+  // consulta de verdade. Caso real: simulações de 19/11 e 06/12/2026 criaram 8
+  // consultas falsas em agendas de clínicas, 4 delas em vagas de plantão.
+  if (ctx.dryRun) {
+    console.log(
+      `[scheduler] criar_agendamento SIMULADO conv=${ctx.conversationId} slot=${ld.selected_slot_iso} — nada foi criado na agenda`,
+    );
+    return {
+      result: JSON.stringify({
+        ok: true,
+        appointment_id: "dry-run",
+        datetime: ld.selected_slot_iso,
+        simulado: true,
+      }),
+      patch: {
+        appointment_id: "dry-run",
+        name: leadName,
+        booked_slot_iso: ld.selected_slot_iso,
+      },
+    };
+  }
 
   // Google Calendar
   if (ctx.integrations.googleCalendar) {

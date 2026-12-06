@@ -158,6 +158,7 @@ import { isTechRetryReply } from "./booking-failure";
 import { removerVocativoInformal } from "./vocativo-guard";
 import { corrigirSaudacao } from "./saudacao-guard";
 import { ofertaAguardaPedido } from "./sinal-de-agendamento";
+import { plantaoDoLead, semHorariosForaDoPlantao } from "./plantao";
 import {
   agendaTravadaAteValores,
   deveForcarRepasseComercial,
@@ -757,6 +758,21 @@ export async function runAgentTurn(conversationId: string): Promise<void> {
     const interestBefore = (leadData.interest ?? "").trim();
     const leads360Synced = !!leadData.leads360_lead_sent;
     const agentSettings = (agent.data.settings as Record<string, string> | null) ?? {};
+
+    // Lead do plantão (campanha com datas fixas): horário de outro dia ofertado
+    // antes sai da conversa — senão "pode ser terça" ainda casava com ele.
+    {
+      const plantao = plantaoDoLead({
+        settings: agentSettings,
+        history,
+        anuncio: helenaContact?.utm?.content,
+      });
+      const limpo = plantao ? semHorariosForaDoPlantao(plantao, leadData) : null;
+      if (limpo?.mudou) {
+        leadData = limpo.leadData;
+        console.log(`[orch] conv=${conversationId} horários fora do plantão removidos da oferta`);
+      }
+    }
 
     // ── Trava: a equipe assumiu a conversa ─────────────────────────────────
     // Opção pausar_quando_equipe_assume. A atendente escreveu para o lead numa
